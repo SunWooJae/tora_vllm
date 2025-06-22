@@ -1398,6 +1398,8 @@ class ExecuteModelRequest(
     last_sampled_token_ids: Optional[torch.Tensor] = None
     # Async callback
     async_callback: Optional[Callable] = None
+    # ---- ToRA-Cache: bool mask telling the worker which KV rows to keep
+    tora_alive_mask: Optional[torch.Tensor] = None
 
     @property
     def is_first_multi_step(self) -> bool:
@@ -1444,6 +1446,8 @@ class ExecuteModelRequest(
             finished_requests_ids=self.finished_requests_ids,
             last_sampled_token_ids=self.last_sampled_token_ids.clone()
             if self.last_sampled_token_ids is not None else None,
+            tora_alive_mask=self.tora_alive_mask.clone()
+            if self.tora_alive_mask is not None else None,
             async_callback=self.async_callback)
 
 

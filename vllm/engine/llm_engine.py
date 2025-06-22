@@ -13,6 +13,7 @@ from typing import (TYPE_CHECKING, Any, Callable, ClassVar, Deque, Dict,
 from typing import Sequence as GenericSequence
 from typing import Set, Type, Union, cast
 
+import os # wj
 import torch
 from typing_extensions import TypeVar
 
@@ -398,6 +399,12 @@ class LLMEngine:
         # Flag to set when an input fails to process and the engine should run
         # the next step without re-scheduling.
         self._skip_scheduling_next_step = False
+
+        # wj --- ToRA cache fields ---
+        self._tora_hidden_buf: list[torch.Tensor] = []
+        self._tora_last_prune_step: int = 0
+        self._tora_alive_mask: torch.Tensor | None = None
+        self._step: int = 0
 
         # Don't keep the dummy data in memory
         self.reset_mm_cache()
@@ -1342,7 +1349,9 @@ class LLMEngine:
                 finished_requests_ids=finished_requests_ids,
                 # We use ExecuteModelRequest to pass the last sampled_token_ids
                 # to each of the non-last PP stages for in-place prepare_input.
-                last_sampled_token_ids=last_sampled_token_ids)
+                last_sampled_token_ids=last_sampled_token_ids,
+                tora_alive_mask         = self._tora_alive_mask     # wj    
+            )
 
             if allow_async_output_proc:
                 execute_model_req.async_callback = self.async_callbacks[
@@ -1351,6 +1360,36 @@ class LLMEngine:
             try:
                 outputs = self.model_executor.execute_model(
                     execute_model_req=execute_model_req)
+
+                self._tora_alive_mask = None
+                # wj: Collect ToRA hidden states
+                for sampler_out in outputs:                       # one per scheduled seq-group
+                    if isinstance(sampler_out, SamplerOutput):
+                        if sampler_out.hidden_states is not None:         # [batch, hidden]
+                            # each SamplerOutput only contains 1 token -> batch==1
+                            self._tora_hidden_buf.append(
+                                sampler_out.hidden_states[0].to(torch.float16))
+                            # DEBUG — see buffer growth
+                            print("buf-len", len(self._tora_hidden_buf))
+                # wj: Periodic low-norm pruning
+                if os.getenv("TORA_OFF") != "1":
+                    #INTERVAL, MIN_LEN, FRAC = 8, 64, 0.20     # wj: original
+                    #INTERVAL, MIN_LEN, FRAC = 4, 16, 0.20
+                    #INTERVAL, MIN_LEN, FRAC = 2, 4, 0.25   # very easy to trigger, showing good results
+                    INTERVAL, MIN_LEN, FRAC = 1, 8, 0.7
+                    if (self._step - self._tora_last_prune_step) >= INTERVAL \
+                            and len(self._tora_hidden_buf) > MIN_LEN:
+                        buf   = torch.stack(self._tora_hidden_buf)     # [L, hidden]
+                        norms = buf.norm(p=2, dim=1)
+                        k     = int(FRAC * len(norms))
+                        _, drop_idx = torch.topk(norms, k, largest=False)
+
+                        keep = torch.ones(len(norms), dtype=torch.bool, device=norms.device)
+                        keep[drop_idx] = False
+                        self._tora_alive_mask = keep
+                        self._tora_hidden_buf = [h for h, m in zip(self._tora_hidden_buf, keep) if m]
+                        self._tora_last_prune_step = self._step
+
                 self._skip_scheduling_next_step = False
             except InputProcessingError as e:
                 # The input for this request cannot be processed, so we must
@@ -1436,6 +1475,8 @@ class LLMEngine:
             # queued control plane messages, such as add/remove lora adapters.
             logger.debug("Stopping remote worker execution loop.")
             self.model_executor.stop_remote_worker_execution_loop()
+
+        self._step += 1
 
         return ctx.request_outputs
 

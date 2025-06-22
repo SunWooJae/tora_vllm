@@ -1761,6 +1761,32 @@ class ModelRunner(GPUModelRunnerBase[ModelInputForGPUWithSamplingMetadata]):
         num_steps: int = 1,
         **kwargs,
     ) -> Optional[Union[List[SamplerOutput], IntermediateTensors]]:
+        # ------------------------------------------------------------------ 
+        # ToRA-mask: slice every KV-cache tensor to keep only tokens whose
+        # index is True in the Boolean mask sent by the engine.
+        # The mask arrives as kwarg `tora_alive_mask` that the engine put in
+        # ExecuteModelRequest.  When no pruning happened it is None.
+        # ------------------------------------------------------------------
+        #self.return_hidden_states = (os.getenv("TORA_OFF") != "1")
+        self.return_hidden_states = True
+        tora_alive_mask = kwargs.pop("tora_alive_mask", None)
+        if tora_alive_mask is not None and len(kv_caches) > 0:
+            # place the mask on the same device as the caches
+            device = kv_caches[0][0].device if isinstance(kv_caches[0], tuple) \
+                    else kv_caches[0].device
+            mask = tora_alive_mask.to(device)
+
+            def _slice(cache):
+                # Some models keep K and V stacked, others as (k,v) tuple.
+                if isinstance(cache, tuple):
+                    k, v = cache
+                    return (k[:, :, mask, :], v[:, :, mask, :])
+                # stacked shape [2, n_heads, L, head_dim]
+                return cache[:, :, mask, :]
+
+            kv_caches = [_slice(c) for c in kv_caches]
+            # -------- wj
+
         if num_steps > 1:
             raise ValueError("num_steps > 1 is not supported in ModelRunner")
 
@@ -1892,7 +1918,26 @@ class ModelRunner(GPUModelRunnerBase[ModelInputForGPUWithSamplingMetadata]):
 
         logits = self.model.compute_logits(hidden_or_intermediate_states,
                                            model_input.sampling_metadata)
+       
+        _tora_hid = None               # <- 1. local cache
+        if self.return_hidden_states:   # <- 2. grab the tensor *before* sampling
+            assert model_input.sampling_metadata is not None
+            idx = model_input.sampling_metadata.selected_token_indices
+            if model_input.is_prompt:
+                _tora_hid = hidden_or_intermediate_states.index_select(0, idx)
+            elif decode_meta.use_cuda_graph:
+                _tora_hid = hidden_or_intermediate_states[: len(idx)]
+            else:
+                _tora_hid = hidden_or_intermediate_states
 
+            # non-driver GPU -> send a minimal SamplerOutput upstream
+            if not self.is_driver_worker:
+                from vllm.sampling.samplers import SamplerOutput
+                return [SamplerOutput(sampled_token_ids=None,
+                                    outputs=[], hidden_states=_tora_hid)]
+        # -----------------------------------------------------------------
+
+        # wj: go below 
         if self.is_driver_worker:
             if model_input.async_callback is not None:
                 model_input.async_callback()
@@ -1907,6 +1952,14 @@ class ModelRunner(GPUModelRunnerBase[ModelInputForGPUWithSamplingMetadata]):
                 logits=logits,
                 sampling_metadata=model_input.sampling_metadata,
             )
+            # wj
+            # hand the tensor to the engine so that ToRA can use it
+            if self.return_hidden_states:
+                output.hidden_states = _tora_hid
+                if model_input.is_prompt:
+                    # needed for prefix-cache bookkeeping
+                    output.prefill_hidden_states = hidden_or_intermediate_states
+
             if (self.observability_config is not None
                     and self.observability_config.collect_model_forward_time
                     and output is not None):
@@ -1948,20 +2001,20 @@ class ModelRunner(GPUModelRunnerBase[ModelInputForGPUWithSamplingMetadata]):
         if not self.is_driver_worker:
             return []
 
-        if self.return_hidden_states:
-            # we only need to pass hidden states of most recent token
-            assert model_input.sampling_metadata is not None
-            indices = model_input.sampling_metadata.selected_token_indices
-            if model_input.is_prompt:
-                hidden_states = hidden_or_intermediate_states.index_select(
-                    0, indices)
-                output.prefill_hidden_states = hidden_or_intermediate_states
-            elif decode_meta.use_cuda_graph:
-                hidden_states = hidden_or_intermediate_states[:len(indices)]
-            else:
-                hidden_states = hidden_or_intermediate_states
+        # if self.return_hidden_states:
+        #     # we only need to pass hidden states of most recent token
+        #     assert model_input.sampling_metadata is not None
+        #     indices = model_input.sampling_metadata.selected_token_indices
+        #     if model_input.is_prompt:
+        #         hidden_states = hidden_or_intermediate_states.index_select(
+        #             0, indices)
+        #         output.prefill_hidden_states = hidden_or_intermediate_states
+        #     elif decode_meta.use_cuda_graph:
+        #         hidden_states = hidden_or_intermediate_states[:len(indices)]
+        #     else:
+        #         hidden_states = hidden_or_intermediate_states
 
-            output.hidden_states = hidden_states
+        #     output.hidden_states = hidden_states
 
         return [output]
 
